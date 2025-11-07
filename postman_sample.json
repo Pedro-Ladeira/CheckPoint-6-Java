@@ -1,0 +1,331 @@
+{
+  "info": {
+    "name": "CP6 Banco Tranquilo",
+    "_postman_id": "12345-cp6",
+    "description": "Coleção de exemplo para testar o endpoint de pagamento",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Criar pagamento",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"amount\": 150.50,\n  \"cardNumber\": \"4111111111111111\",\n  \"cardHolder\": \"Fulano de Tal\",\n  \"expiry\": \"12/2026\",\n  \"cvv\": \"123\",\n  \"email\": \"cliente@example.com\"\n}"
+      },
+      "url": {
+        "raw": "http://localhost:8080/api/payments",
+        "protocol": "http",
+        "host": ["localhost"],
+        "port": "8080",
+        "path": ["api","payments"]
+      }
+    }
+  ]
+}
+# CP-6-Java - Integração Pagamentos (Banco Tranquilo)
+
+Projeto Spring Boot de exemplo para a prova: integra Spring Boot + RabbitMQ + JPA + envio de e-mail.
+
+Passos rápidos para rodar o projeto localmente:
+
+1. Instale e rode RabbitMQ (local):
+   - Acesse http://localhost:15672/ para o dashboard (usuário/padrao guest/guest).
+2. Instale e rode PostgreSQL e crie o banco e usuário indicados em `application.properties`:
+   - DB: tranquilo_db
+   - User: tranquilo_user
+   - Pass: tranquilo_pass
+3. Opcional: rode um servidor SMTP de teste como MailDev (porta 1025) para visualizar os e-mails.
+
+Executar:
+
+    mvn spring-boot:run
+
+Endpoints:
+
+- POST /api/payments
+  Recebe um JSON com campos: amount, cardNumber, cardHolder, expiry, cvv, email
+  Retorna: { "transactionId": "..." }
+
+Observações:
+- Para demo, o processamento do Banco Tranquilo é simulado por um listener que consome da queue de requests e publica uma resposta (CONFIRMED ou DECLINED) na queue de responses.
+- Ao CONFIRMED, a aplicação envia um e-mail para o comprador.
+
+Configuração do banco a enviar ao professor (exemplo PostgreSQL):
+- JDBC URL: jdbc:postgresql://<host>:5432/tranquilo_db
+- Username: tranquilo_user
+- Password: tranquilo_pass
+
+Proverbio: "Quem ouve, esquece. Quem vê, lembra. Quem faz, aprende." - Provérbio chinês.
+# Server
+server.port=8080
+
+# RabbitMQ
+spring.rabbitmq.host=localhost
+spring.rabbitmq.port=5672
+spring.rabbitmq.username=guest
+spring.rabbitmq.password=guest
+
+# Datasource (PostgreSQL example)
+spring.datasource.url=jdbc:postgresql://localhost:5432/tranquilo_db
+spring.datasource.username=tranquilo_user
+spring.datasource.password=tranquilo_pass
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+
+# Mail (configure a real SMTP or use a local fake SMTP like MailDev or Papercut)
+spring.mail.host=localhost
+spring.mail.port=1025
+spring.mail.username=
+spring.mail.password=
+spring.mail.properties.mail.smtp.auth=false
+spring.mail.properties.mail.smtp.starttls.enable=false
+
+# Logging
+logging.level.org.springframework=INFO
+package br.com.fiap.controller;
+
+import br.com.fiap.dto.PaymentRequest;
+import br.com.fiap.service.PaymentService;
+import jakarta.validation.Valid;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/payments")
+public class PaymentController {
+
+    private final PaymentService paymentService;
+
+    public PaymentController(PaymentService paymentService) {
+        this.paymentService = paymentService;
+    }
+
+    @PostMapping
+    public ResponseEntity<Map<String, String>> createPayment(@Valid @RequestBody PaymentRequest request) {
+        String txId = paymentService.createPayment(request);
+        return ResponseEntity.ok(Map.of("transactionId", txId));
+    }
+}
+package br.com.fiap.listener;
+
+import br.com.fiap.config.RabbitConfig;
+import br.com.fiap.dto.PaymentResponse;
+import br.com.fiap.service.EmailService;
+import br.com.fiap.service.PaymentService;
+import br.com.fiap.repository.PaymentTransactionRepository;
+import br.com.fiap.entity.PaymentTransaction;
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.stereotype.Component;
+
+@Component
+public class PaymentResponseListener {
+
+    private final PaymentService paymentService;
+    private final PaymentTransactionRepository repository;
+    private final EmailService emailService;
+
+    public PaymentResponseListener(PaymentService paymentService, PaymentTransactionRepository repository, EmailService emailService) {
+        this.paymentService = paymentService;
+        this.repository = repository;
+        this.emailService = emailService;
+    }
+
+    @RabbitListener(queues = RabbitConfig.RESPONSE_QUEUE)
+    public void onResponse(PaymentResponse response) {
+        paymentService.handleResponse(response);
+
+        if ("CONFIRMED".equalsIgnoreCase(response.getStatus())) {
+            repository.findByTransactionId(response.getTransactionId()).ifPresent(tx -> {
+                // send confirmation email
+                emailService.sendPaymentConfirmation(tx.getEmail(), response.getTransactionId(), tx.getAmount().toString());
+            });
+        }
+    }
+}
+package br.com.fiap.listener;
+
+import br.com.fiap.config.RabbitConfig;
+import br.com.fiap.dto.PaymentRequest;
+import br.com.fiap.dto.PaymentResponse;
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.util.Random;
+
+@Component
+public class PaymentRequestListener {
+
+    private final RabbitTemplate rabbitTemplate;
+    private final Random random = new Random();
+
+    public PaymentRequestListener(RabbitTemplate rabbitTemplate) {
+        this.rabbitTemplate = rabbitTemplate;
+    }
+
+    @RabbitListener(queues = RabbitConfig.REQUEST_QUEUE)
+    public void onRequest(PaymentRequest request) throws InterruptedException {
+        // Simulate processing delay and call to Banco Tranquilo API
+        Thread.sleep(1500);
+
+        String txId = request.getCardHolder(); // we stored txId there in the sender
+
+        // Randomly approve or decline for demo purposes
+        boolean approved = random.nextInt(100) < 80; // 80% chance approve
+
+        PaymentResponse response = new PaymentResponse();
+        response.setTransactionId(txId);
+        if (approved) {
+            response.setStatus("CONFIRMED");
+            response.setMessage("Pagamento confirmado pelo Banco Tranquilo");
+        } else {
+            response.setStatus("DECLINED");
+            response.setMessage("Pagamento recusado pelo Banco Tranquilo");
+        }
+
+        rabbitTemplate.convertAndSend(RabbitConfig.EXCHANGE, RabbitConfig.RESPONSE_ROUTING_KEY, response);
+    }
+}
+package br.com.fiap.service;
+
+import br.com.fiap.config.RabbitConfig;
+import br.com.fiap.dto.PaymentRequest;
+import br.com.fiap.dto.PaymentResponse;
+import br.com.fiap.entity.PaymentTransaction;
+import br.com.fiap.repository.PaymentTransactionRepository;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.OffsetDateTime;
+import java.util.UUID;
+
+@Service
+public class PaymentService {
+
+    private final PaymentTransactionRepository repository;
+    private final RabbitTemplate rabbitTemplate;
+
+    public PaymentService(PaymentTransactionRepository repository, RabbitTemplate rabbitTemplate) {
+        this.repository = repository;
+        this.rabbitTemplate = rabbitTemplate;
+    }
+
+    public String createPayment(PaymentRequest request) {
+        String txId = UUID.randomUUID().toString();
+
+        PaymentTransaction tx = new PaymentTransaction();
+        tx.setTransactionId(txId);
+        tx.setAmount(request.getAmount());
+        tx.setEmail(request.getEmail());
+        tx.setStatus("PENDING");
+        tx.setCreatedAt(OffsetDateTime.now());
+        repository.save(tx);
+
+        // send to RabbitMQ for processing by the bank integration
+        rabbitTemplate.convertAndSend(RabbitConfig.EXCHANGE, RabbitConfig.REQUEST_ROUTING_KEY, requestWithId(request, txId));
+
+        return txId;
+    }
+
+    private PaymentRequest requestWithId(PaymentRequest req, String txId) {
+        // we reuse PaymentRequest but the listener expects transactionId via header - to keep simple, set cardHolder to txId temporarily
+        req.setCardHolder(txId);
+        return req;
+    }
+
+    public void handleResponse(PaymentResponse response) {
+        repository.findByTransactionId(response.getTransactionId()).ifPresent(tx -> {
+            tx.setStatus(response.getStatus());
+            tx.setUpdatedAt(OffsetDateTime.now());
+            repository.save(tx);
+        });
+    }
+}
+package br.com.fiap.dto;
+
+import jakarta.validation.constraints.*;
+import java.math.BigDecimal;
+
+public class PaymentRequest {
+
+    @NotNull
+    @DecimalMin(value = "0.01")
+    private BigDecimal amount;
+
+    @NotBlank
+    private String cardNumber;
+
+    @NotBlank
+    private String cardHolder;
+
+    @NotBlank
+    private String expiry;
+
+    @NotBlank
+    private String cvv;
+
+    @Email
+    @NotBlank
+    private String email;
+
+    // getters and setters
+    public BigDecimal getAmount() {
+        return amount;
+    }
+
+    public void setAmount(BigDecimal amount) {
+        this.amount = amount;
+    }
+
+    public String getCardNumber() {
+        return cardNumber;
+    }
+
+    public void setCardNumber(String cardNumber) {
+        this.cardNumber = cardNumber;
+    }
+
+    public String getCardHolder() {
+        return cardHolder;
+    }
+
+    public void setCardHolder(String cardHolder) {
+        this.cardHolder = cardHolder;
+    }
+
+    public String getExpiry() {
+        return expiry;
+    }
+
+    public void setExpiry(String expiry) {
+        this.expiry = expiry;
+    }
+
+    public String getCvv() {
+        return cvv;
+    }
+
+    public void setCvv(String cvv) {
+        this.cvv = cvv;
+    }
+
+    public String getEmail() {
+        return email;
+    }
+
+    public void setEmail(String email) {
+        this.email = email;
+    }
+}
+

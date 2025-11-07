@@ -1,0 +1,39 @@
+version: '3.8'
+
+services:
+  rabbit:
+    image: rabbitmq:3-management
+    container_name: fiap_rabbit
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+
+  maildev:
+    image: maildev/maildev
+    container_name: fiap_maildev
+    ports:
+      - "1080:1080" # Web UI
+      - "1025:1025" # SMTP
+
+  oracle:
+    image: gvenzl/oracle-xe:21-slim
+    container_name: fiap_oracle
+    environment:
+      ORACLE_PASSWORD: oracle_pass
+    ports:
+      - "1521:1521"
+      - "5500:5500"
+    healthcheck:
+      test: ["CMD-SHELL", "tnsping localhost || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+
+networks:
+  default:
+    name: fiap-network
+
